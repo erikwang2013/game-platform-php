@@ -264,6 +264,8 @@ direction: in=买入游戏币 / out=卖出游戏币
 
 错误: 422 平台币余额不足 / 404 游戏不可用
 
+幂等：可选传 `idempotency_key`（≤64 字符，或 `Idempotency-Key` 请求头）。同用户同键的重试返回首次成交记录，不会重复兑换。
+
 #### POST /api/v1/exchange/sell — 卖出游戏币
 
 ```
@@ -285,6 +287,8 @@ direction: in=买入游戏币 / out=卖出游戏币
 ```
 
 错误: 422 游戏币余额不足
+
+幂等：可选传 `idempotency_key`（≤64 字符，或 `Idempotency-Key` 请求头）。同用户同键的重试返回首次成交记录，不会重复兑换；验证码校验前即命中重放。
 
 #### GET /api/v1/exchange/records — 兑换记录
 

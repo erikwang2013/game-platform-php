@@ -6,7 +6,9 @@ declare(strict_types=1);
 namespace app\api\v1\controller;
 use app\event\EventBus;
 use app\model\EventOutbox;
+use app\model\WebhookDelivery;
 use common\model\PlatformConfig;
+use common\SnowflakeService;
 use erikwang2013\apidoc\annotation as Apidoc;
 use support\Log;
 use support\Request;
@@ -16,6 +18,9 @@ use support\Response;
 #[Apidoc\Group("webhook")]
 class WebhookController extends BaseController
 {
+    /** 首次投递失败后入队重试的初始延迟（秒），与 WebhookRetryWorker::backoffSeconds(1) 一致 */
+    private const RETRY_BASE = 60;
+
     private string $configGroup = 'webhook';
 
     #[Apidoc\Title("Webhook 订阅列表")]
@@ -121,14 +126,34 @@ class WebhookController extends BaseController
                 if (!$data || !in_array($event, $data['events'] ?? [], true)) continue;
                 $subscriberId = strstr((string) $c->key, '_', true);
                 if ($ownerId === '' || $subscriberId === false || $subscriberId !== $ownerId) continue;
-                $ok = (new static())->deliver($data['url'], [
+                $url = (string) ($data['url'] ?? '');
+                $subKey = mb_substr((string) $c->key, 0, 100);
+                $storedEventId = $eventId !== null && $eventId !== '' ? mb_substr($eventId, 0, 100) : '';
+
+                // 同订阅同事件已在重试队列中：本次不再直投，避免 Outbox 重放时重复投递
+                if ($storedEventId !== ''
+                    && WebhookDelivery::where('subscription_key', $subKey)
+                        ->where('event_id', $storedEventId)
+                        ->exists()
+                ) {
+                    continue;
+                }
+
+                $body = [
                     'event' => $event,
                     'event_id' => $eventId,
                     'payload' => $payload,
                     'timestamp' => time(),
-                ]);
+                ];
+                $error = null;
+                $ok = self::deliverBody($url, $body, $error);
                 if (!$ok) {
-                    $failed[] = (string) ($data['url'] ?? '');
+                    $failed[] = $url;
+                    // 按订阅者落重试队列，由 WebhookRetryWorker 独立重投；
+                    // 不抛异常让 Outbox 重投整个事件（那会重复投递给已成功的其它订阅者）
+                    if ($storedEventId !== '') {
+                        self::enqueueRetry($subKey, (int) $ownerId, $url, $event, $storedEventId, $body, (string) $error);
+                    }
                 }
             }
         } catch (\Throwable $e) {
@@ -140,12 +165,6 @@ class WebhookController extends BaseController
             }
         }
 
-        // 订阅者级失败不得升级为事件级失败：原先这里对可靠事件抛异常，EventConsumer 会把整行
-        // retry_count++ 后重投 ⇒ **已成功投递的其它订阅者会再次收到同一事件**，而一个恒返 5xx 的
-        // 订阅者即可让全站可靠事件持续重投直到死信（商户按 webhook 记账＝重复入账）。
-        // 失败订阅者的重投需要按订阅者记账的队列，当前没有 ⇒ 此处只留聚合日志（deliver 内已逐条记）。
-        // ponytail: webhook 投递现为尽力而为；要按订阅者重试时，把 (订阅键, event_id) 落一张带
-        // next_attempt_at 的表，由独立进程重投，别再走「抛异常让 Outbox 重投整个事件」那条路。
         if ($failed !== []) {
             Log::warning('Webhook deliver failed for subscribers', [
                 'event'  => $event,
@@ -154,14 +173,57 @@ class WebhookController extends BaseController
         }
     }
 
+    /** 失败订阅者入队：唯一键 (subscription_key, event_id) 保证同一事件重试只入队一次 */
+    private static function enqueueRetry(
+        string $subscriptionKey,
+        int $userId,
+        string $url,
+        string $event,
+        string $eventId,
+        array $body,
+        string $error
+    ): void {
+        try {
+            $row = new WebhookDelivery();
+            $row->id = SnowflakeService::generate();
+            $row->subscription_key = $subscriptionKey;
+            $row->user_id = $userId;
+            $row->url = mb_substr($url, 0, 500);
+            $row->event = mb_substr($event, 0, 100);
+            $row->event_id = $eventId;
+            $row->body = json_encode($body, JSON_UNESCAPED_UNICODE);
+            $row->attempts = 1; // 首次直投已失败一次
+            $row->next_attempt_at = date('Y-m-d H:i:s', time() + self::RETRY_BASE);
+            $row->status = WebhookDelivery::STATUS_PENDING;
+            $row->last_error = mb_substr($error, 0, 500);
+            $row->save();
+        } catch (\Throwable $e) {
+            // 撞唯一键 = 已入队；其它写失败也只能留日志，不能反过来中断事件消费
+            Log::warning('Webhook retry enqueue failed: ' . $e->getMessage(), [
+                'event'    => $event,
+                'event_id' => $eventId,
+            ]);
+        }
+    }
+
     protected function deliver(string $url, array $data): bool
     {
-        if (!self::isSafeWebhookUrl($url)) return false;
+        return self::deliverBody($url, $data);
+    }
+
+    /** 单次投递（dispatch / 重试 worker / test 端点共用）；失败原因通过 $error 带出 */
+    public static function deliverBody(string $url, array $data, ?string &$error = null): bool
+    {
+        if (!self::isSafeWebhookUrl($url)) {
+            $error = 'unsafe webhook url';
+            return false;
+        }
         try {
             // 禁重定向：isSafeWebhookUrl 只校验首跳，跟随 302 可被重定向到内网
             (new \GuzzleHttp\Client(['timeout' => 5, 'allow_redirects' => false]))->post($url, ['json' => $data]);
             return true;
         } catch (\Throwable $e) {
+            $error = mb_substr($e->getMessage(), 0, 500);
             Log::warning('Webhook deliver failed: ' . $e->getMessage(), [
                 'url' => $url,
                 'event' => $data['event'] ?? '',

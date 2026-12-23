@@ -309,8 +309,10 @@ CREATE TABLE IF NOT EXISTS `game_exchange_record` (
     `game_amount` DECIMAL(18,4) NOT NULL COMMENT '游戏币数量（in=扣点差后到账的游戏币净额 / out=卖出的游戏币数）',
     `rate` DECIMAL(18,8) NOT NULL COMMENT '成交汇率',
     `spread_fee` DECIMAL(18,4) NOT NULL DEFAULT 0.0000 COMMENT '点差费用（in: 游戏币 / out: 平台币）',
+    `request_id` VARCHAR(64) DEFAULT NULL COMMENT '客户端幂等键（同一用户唯一，重试返回原单）',
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '兑换时间',
     PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_user_request` (`user_id`, `request_id`),
     KEY `idx_user_id` (`user_id`),
     KEY `idx_game_id` (`game_id`),
     KEY `idx_created_at` (`created_at`)
@@ -1075,6 +1077,29 @@ CREATE TABLE IF NOT EXISTS `game_event_outbox` (
     UNIQUE KEY `uk_event_id` (`event_id`),
     KEY `idx_status_occurred` (`status`, `occurred_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='可靠事件投递表（Outbox）';
+
+-- ============================================================
+-- Webhook 按订阅者重试队列
+-- 投递失败才有行；成功即删行，超过重试上限置 status=1(dead) 留痕
+-- ============================================================
+CREATE TABLE IF NOT EXISTS `game_webhook_delivery` (
+    `id` BIGINT UNSIGNED NOT NULL COMMENT '主键ID，由snowflake生成',
+    `subscription_key` VARCHAR(100) NOT NULL COMMENT '订阅键（PlatformConfig key：{userId}_{hookId}）',
+    `user_id` BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '订阅所属用户ID',
+    `url` VARCHAR(500) NOT NULL COMMENT '回调地址',
+    `event` VARCHAR(100) NOT NULL COMMENT '事件类型',
+    `event_id` VARCHAR(100) NOT NULL COMMENT '事件幂等键（与 subscription_key 联合唯一）',
+    `body` MEDIUMTEXT NOT NULL COMMENT '完整投递请求体 JSON',
+    `attempts` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '已尝试次数：首次直投失败记为 1，重试每次 +1',
+    `next_attempt_at` DATETIME NOT NULL COMMENT '下次可尝试时间（兼作多实例认领租约）',
+    `status` TINYINT NOT NULL DEFAULT 0 COMMENT '状态: 0=pending 1=dead',
+    `last_error` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '最近一次失败原因',
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_sub_event` (`subscription_key`, `event_id`),
+    KEY `idx_status_next` (`status`, `next_attempt_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Webhook 按订阅者重试队列';
 
 -- ============================================================
 -- 种子数据

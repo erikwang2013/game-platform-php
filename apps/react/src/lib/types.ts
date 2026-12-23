@@ -118,6 +118,8 @@ export interface ExchangeRequest {
   direction: ExchangeDirection;
   /** direction='out'（卖）时，后端复用该字段承载「游戏币」数量，见 ExchangeController::quote */
   platform_amount: string;
+  /** 下单幂等键：同一次提交的重试复用，响应丢失时由服务端返回原成交 */
+  idempotency_key?: string;
 }
 
 /** direction='in'（买）的询价结果 —— **不导出**：消费者用下面那个联合 `ExchangeQuote`（零处按名引用本名） */

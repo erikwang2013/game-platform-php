@@ -7,6 +7,7 @@ declare(strict_types=1);
 
 namespace app\api\v1\controller;
 
+use common\Captcha;
 use erikwang2013\apidoc\annotation as Apidoc;
 use support\Request;
 use support\Response;
@@ -33,7 +34,7 @@ class CaptchaController
         $difficulty = $request->input('difficulty', 'medium');
 
         try {
-            $result = captcha_create('click', ['difficulty' => $difficulty]);
+            $result = Captcha::create('click', ['difficulty' => $difficulty]);
 
             return json([
                 'code' => 0,

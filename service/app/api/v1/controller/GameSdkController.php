@@ -140,7 +140,10 @@ class GameSdkController extends BaseController
 
         $provider = ProviderFactory::create($request->game);
 
-        return Db::transaction(function () use ($provider, $request, $currencyId, $sessionId, $amount, $roundId, $meta) {
+        $events = [];
+        $response = Db::transaction(function () use ($provider, $request, $currencyId, $sessionId, $amount, $roundId, $meta, &$events) {
+            // 死锁重试会重跑本闭包：每次尝试都从空事件表开始，避免失败尝试的事件被重复带出去
+            $events = [];
             $result = $provider->settle($request->userId, $request->gameId, $currencyId, $sessionId, $amount, $roundId, $meta);
 
             if ($result['success']) {
@@ -153,28 +156,35 @@ class GameSdkController extends BaseController
                     ->update(['ended_at' => date('Y-m-d H:i:s')]);
 
                 // 自研游戏事件统一映射（M5）：喂 M3 活动引擎与风控
-                EventBus::emit('game.round_settled', [
+                // emit 放到事务提交之后：事务内发会在回滚后留下幻影事件，消费方也可能读不到未提交数据
+                $events[] = ['game.round_settled', [
                     'user_id'    => $request->userId,
                     'game_id'    => $request->gameId,
                     'session_id' => $sessionId,
                     'round_id'   => $roundId,
                     'result'     => (string) ($meta['result'] ?? ''),
                     'win_amount' => $winAmount,
-                ]);
+                ]];
 
                 // 与 provider 回调一致的反作弊旁路（非可靠事件，异常不阻塞主链路）
-                EventBus::emit(AntiCheatService::EVENT_ROUND_FINISHED, [
+                $events[] = [AntiCheatService::EVENT_ROUND_FINISHED, [
                     'user_id'    => $request->userId,
                     'game_id'    => $request->gameId,
                     'session_id' => $sessionId,
                     'round_id'   => $roundId,
                     'result'     => (string) ($meta['result'] ?? ''),
                     'win_amount' => $winAmount,
-                ]);
+                ]];
             }
 
             return $this->success($result);
         }, 3);
+
+        foreach ($events as [$eventName, $eventPayload]) {
+            EventBus::emit($eventName, $eventPayload);
+        }
+
+        return $response;
     }
 
     /**

@@ -23,7 +23,8 @@ return [
     'instant_completion' => false, // 个人件都很小，秒传收益不抵多一处 Redis 依赖
     'lax_mode' => true,            // 客户端跳过 md5 ⇒ 单块直传（代价：秒传/完整性校验不可用）
 
-    'root_dir' => 'storage/app/aetherupload',
+    // 插件按 base_path() 拼相对路径，不能填绝对路径；多机负载均衡时把共享存储挂载/软链到该相对路径，两棵树指向同一处
+    'root_dir' => getenv('AETHERUPLOAD_ROOT_DIR') ?: 'storage/app/aetherupload',
     'chunk_size' => 1000000,
     'resource_subdir_rule' => 'month',
 

@@ -427,3 +427,23 @@ test('提现申请带幂等键时原样进请求体（响应丢失后重试复�
     clicks: [{ x: 10, y: 20 }],
   });
 });
+
+test('兑换下单带幂等键时原样进请求体（响应丢失后重试复用同一键）', async () => {
+  tokens.set('t1', 'r1');
+  calls.length = 0;
+  reply = { ok: true, code: 0, data: { exchange_id: 'e2' } };
+  await api.exchangeBuy({
+    game_id: 'g1',
+    currency_id: 'c1',
+    direction: 'in',
+    platform_amount: '5.25',
+    idempotency_key: 'idem-2',
+  });
+  assert.deepEqual(JSON.parse(String(calls[0]!.init?.body)), {
+    game_id: 'g1',
+    currency_id: 'c1',
+    direction: 'in',
+    platform_amount: '5.25',
+    idempotency_key: 'idem-2',
+  });
+});

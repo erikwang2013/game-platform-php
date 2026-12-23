@@ -255,6 +255,8 @@ Response: {
 
 Error: 422 insufficient platform token balance / 404 game unavailable
 
+Idempotency: Optional `idempotency_key` (≤64 chars, or the `Idempotency-Key` header). A retry with the same key for the same user returns the originally completed exchange without exchanging again.
+
 #### POST /api/v1/exchange/sell — Sell Game Currency
 ```
 Authentication required: Yes
@@ -275,6 +277,8 @@ Response: {
 ```
 
 Error: 422 insufficient game currency balance
+
+Idempotency: Optional `idempotency_key` (≤64 chars, or the `Idempotency-Key` header). A retry with the same key for the same user returns the originally completed exchange without exchanging again; replay is checked before captcha verification.
 
 #### GET /api/v1/exchange/records — Exchange Records
 ```

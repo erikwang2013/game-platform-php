@@ -25,6 +25,10 @@ class RiskIpCron
 {
     /** 检查间隔（秒）：每 30 分钟看一次是否进入 03:00 窗口 */
     private const CHECK_INTERVAL = 1800;
+    /** 日维护互斥键前缀（按日期）：多实例部署下同一天只允许一台实例真跑（SET NX EX，同 AntiCheatWorker） */
+    private const LOCK_KEY_PREFIX = 'risk:ip_cron:daily:';
+    /** 锁 TTL（秒）：崩溃兜底须小于检查间隔，进程崩掉后下个 30 分钟 tick 仍能补跑 */
+    private const LOCK_TTL = 1800;
 
     private string $lastRun = '';
 
@@ -45,9 +49,30 @@ class RiskIpCron
     public function tick(): void
     {
         try {
-            if (date('G') === '3' && $this->lastRun !== date('Y-m-d')) {
-                self::runDaily();
-                $this->lastRun = date('Y-m-d');
+            $today = date('Y-m-d');
+            if (date('G') === '3' && $this->lastRun !== $today) {
+                $lockKey = self::LOCK_KEY_PREFIX . $today;
+                $token = bin2hex(random_bytes(8));
+                // 抢不到 = 别的实例今天已接手，直接返回（不是失败，不刷日志）
+                if (!Redis::set($lockKey, $token, 'EX', self::LOCK_TTL, 'NX')) {
+                    return;
+                }
+                try {
+                    self::runDaily();
+                    $this->lastRun = $today;
+                } catch (\Throwable $e) {
+                    // 只删自己的锁：失败后下一个 30 分钟 tick 才能由任一实例重试
+                    try {
+                        Redis::eval(
+                            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                            1,
+                            $lockKey,
+                            $token
+                        );
+                    } catch (\Throwable) {
+                    }
+                    throw $e;
+                }
             }
         } catch (\Throwable $e) {
             Log::error('RiskIpCron run failed: ' . $e->getMessage());

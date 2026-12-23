@@ -27,6 +27,7 @@ class ExchangeRecord extends Model
         'game_amount',
         'rate',
         'spread_fee',
+        'request_id',
     ];
 
     protected $casts = [

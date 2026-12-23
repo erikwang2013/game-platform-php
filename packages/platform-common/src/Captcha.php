@@ -10,7 +10,7 @@ namespace common;
 use Erikwang2013\Poster\Captcha\CaptchaManager;
 use Erikwang2013\Poster\Drivers\DriverFactory;
 use Erikwang2013\Poster\PosterConfig;
-use Erikwang2013\Poster\Storage\StorageFactory;
+use Erikwang2013\Poster\Storage\StorageInterface;
 
 /**
  * 点击验证码的坐标规范化与校验 —— admin / service 两棵树共用同一份实现。
@@ -33,6 +33,24 @@ class Captcha
             fn($c) => [$c['x'] ?? $c[0] ?? 0, $c['y'] ?? $c[1] ?? 0],
             $clicks
         );
+    }
+
+    /**
+     * 生成点击验证码（替代 vendor 的 captcha_create()，存储强制走共享 Redis）。
+     * 两棵树共用同一份实现，避免 vendor 默认存储在本机文件与 Redis 之间按实例漂移。
+     */
+    public static function create(string $type = 'click', array $options = []): array
+    {
+        $captcha = self::manager()->create($type);
+        $difficulty = $options['difficulty'] ?? PosterConfig::get('captcha.default_difficulty');
+        if ($difficulty !== null) {
+            $captcha->setDifficulty((string) $difficulty);
+        }
+        if (isset($options['background'])) {
+            $captcha->setBackground((string) $options['background']);
+        }
+
+        return $captcha->generate();
     }
 
     /**
@@ -59,12 +77,22 @@ class Captcha
         // 宁可少一层限流，也不能退回共享常量——同一 key 的 max_attempts 仍在兜着。
         $identity = $ip !== '' ? $ip : 'anon:' . uniqid('', true);
 
-        $manager = new CaptchaManager(
-            DriverFactory::create(PosterConfig::get('image.driver')),
-            StorageFactory::create(PosterConfig::get('captcha.storage')),
-            static fn(): string => $identity
-        );
+        return self::manager(static fn(): string => $identity)
+            ->verify($key, ['type' => $type, 'data' => $data]);
+    }
 
-        return $manager->verify($key, ['type' => $type, 'data' => $data]);
+    private static function manager(?callable $identityResolver = null): CaptchaManager
+    {
+        return new CaptchaManager(
+            DriverFactory::create(PosterConfig::get('image.driver')),
+            self::storage(),
+            $identityResolver
+        );
+    }
+
+    /** 验证码存储固定走 Redis（连接参数来自 config/redis.php），不再让 vendor 回退到本机文件 */
+    private static function storage(): StorageInterface
+    {
+        return new CaptchaRedisStorage();
     }
 }

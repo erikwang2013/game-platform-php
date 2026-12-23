@@ -56,6 +56,11 @@ return [
         'handler' => app\process\EventConsumer::class,
         'count' => 1,
     ],
+    // Webhook 按订阅者重试：失败投递落 webhook_delivery，退避重投直到成功或死信；多实例靠乐观锁认领
+    'webhook-retry' => [
+        'handler' => app\process\WebhookRetryWorker::class,
+        'count' => 1,
+    ],
     // 非关键事件（game.played/referral.applied）仍走 Redis Pub/Sub，与 Outbox 轮询进程分离
     'event-subscriber' => [
         'handler' => app\process\EventSubscriber::class,

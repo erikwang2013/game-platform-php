@@ -143,7 +143,10 @@ class ProviderController extends BaseController
 
         $provider = ProviderFactory::create($request->game);
 
-        return Db::transaction(function () use ($provider, $userId, $currencyId, $request, $sessionId, $amount, $roundId, $meta) {
+        $events = [];
+        $response = Db::transaction(function () use ($provider, $userId, $currencyId, $request, $sessionId, $amount, $roundId, $meta, &$events) {
+            // 死锁重试会重跑本闭包：每次尝试都从空事件表开始，避免失败尝试的事件被重复带出去
+            $events = [];
             $result = $provider->settle($userId, $request->gameId, $currencyId, $sessionId, $amount, $roundId, $meta);
 
             if ($result['success']) {
@@ -156,18 +159,25 @@ class ProviderController extends BaseController
                     ->update(['ended_at' => date('Y-m-d H:i:s')]);
 
                 // 对局结算完成 → 反作弊旁路（非可靠事件走 Redis Pub/Sub，EventConsumer 内隔离异常不阻塞主链路）
-                EventBus::emit(AntiCheatService::EVENT_ROUND_FINISHED, [
+                // emit 放到事务提交之后：事务内发会在回滚后留下幻影事件，消费方也可能读不到未提交数据
+                $events[] = [AntiCheatService::EVENT_ROUND_FINISHED, [
                     'user_id'    => $userId,
                     'game_id'    => $request->gameId,
                     'session_id' => $sessionId,
                     'round_id'   => $roundId,
                     'result'     => (string) ($meta['result'] ?? ''),
                     'win_amount' => $winAmount,
-                ]);
+                ]];
             }
 
             return $this->success($result);
         }, 3);
+
+        foreach ($events as [$eventName, $eventPayload]) {
+            EventBus::emit($eventName, $eventPayload);
+        }
+
+        return $response;
     }
 
     /**

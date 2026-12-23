@@ -2,7 +2,7 @@
  * Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
  */
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ApiError,
@@ -31,6 +31,12 @@ const DIRECTIONS: Array<{ id: ExchangeDirection; label: MessageKey; hint: Messag
 /** 错误文案的**暂存形**：存「原始错误 + 兜底键」，**不存翻好的串**（理由同上，见 `Wallet.tsx` 的 `Row`）。 */
 type Msg = { err: unknown; fallback: MessageKey };
 
+/** 幂等键：同一次提交的重试复用同一个键，响应丢失后重试由服务端返回原成交，不会二次兑换。 */
+const newIdempotencyKey = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 export function Exchange() {
   const { t } = useI18n();
   const games = useAsync(() => api.games({ per_page: 100 }), []);
@@ -42,6 +48,7 @@ export function Exchange() {
   const [err, setErr] = useState<Msg | null>(null);
   const [quote, setQuote] = useState<{ req: ExchangeRequest; data: ExchangeQuote } | null>(null);
   const [done, setDone] = useState<ExchangeDone | null>(null);
+  const idemKey = useRef<string | null>(null);
   const cap = useCaptcha();
 
   const items = games.data?.items ?? [];
@@ -98,8 +105,9 @@ export function Exchange() {
       // 用询价时那份请求下单，保证「看到的价」与「成交的额」一致
       setDone(await send());
       setQuote(null);
+      idemKey.current = null;
     } catch (e) {
-      // 失败（含 422 验证码错误）：框已关，服务端 message 落在下方错误位，下次确认重取
+      // 失败（含 422 验证码错误）：框已关，服务端 message 落在下方错误位，下次确认重取；保留幂等键供同请求重试
       setErr({ err: e, fallback: 'exchange.failed' });
     } finally {
       setBusy(false);
@@ -110,10 +118,14 @@ export function Exchange() {
     if (!quote) return;
     const req = quote.req;
     // 卖出需验证码（后端强制）；买入不加，故不弹框
-    if (direction === 'in') return commit(() => api.exchangeBuy(req));
+    if (direction === 'in') {
+      const key = (idemKey.current ??= newIdempotencyKey());
+      return commit(() => api.exchangeBuy({ ...req, idempotency_key: key }));
+    }
     const proof = await cap.ask();
     if (!proof) return; // 用户取消
-    await commit(() => api.exchangeSell({ ...req, ...proof }));
+    const key = (idemKey.current ??= newIdempotencyKey());
+    await commit(() => api.exchangeSell({ ...req, ...proof, idempotency_key: key }));
   };
 
   return (
@@ -172,6 +184,7 @@ export function Exchange() {
                   setPickedGame(e.target.value);
                   setPickedCurrency('');
                   setQuote(null);
+                  idemKey.current = null;
                 }}
               >
                 {items.map((g) => (
@@ -192,6 +205,7 @@ export function Exchange() {
                 onChange={(e) => {
                   setPickedCurrency(e.target.value);
                   setQuote(null);
+                  idemKey.current = null;
                 }}
               >
                 {currencies.map((c) => (
@@ -224,6 +238,7 @@ export function Exchange() {
                   onClick={() => {
                     setDirection(d.id);
                     setQuote(null);
+                    idemKey.current = null;
                   }}
                 >
                   {d.id === 'in' ? t('exchange.buy') : t('exchange.sell')}
@@ -244,6 +259,7 @@ export function Exchange() {
                 onChange={(e) => {
                   setAmount(e.target.value);
                   setQuote(null);
+                  idemKey.current = null;
                 }}
               />
             </label>

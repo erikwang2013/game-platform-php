@@ -1,4 +1,6 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
+import 'dart:math';
+
 import '../../i18n/translations.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -27,6 +29,14 @@ class _ExchangePageState extends State<ExchangePage> {
   Map<String, dynamic>? _quote;
   Map<String, dynamic>? _result;
   bool _success = false;
+  /// 幂等键：同一次提交的重试复用，响应丢失后重试由服务端返回原成交而不是再兑换一次
+  String? _idempotencyKey;
+
+  String _newIdempotencyKey() {
+    final rnd = Random.secure();
+    final rand = List.generate(8, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-$rand';
+  }
 
   @override
   void initState() {
@@ -67,6 +77,7 @@ class _ExchangePageState extends State<ExchangePage> {
       _selectedCurrencyId = currencies.isEmpty ? null : currencies.first['id']?.toString();
       _quote = null;
       _result = null;
+      _idempotencyKey = null;
     });
   }
 
@@ -143,6 +154,7 @@ class _ExchangePageState extends State<ExchangePage> {
       if (captcha == null || !mounted) return;
     }
 
+    final idempotencyKey = _idempotencyKey ??= _newIdempotencyKey();
     setState(() {
       _loading = true;
       _error = null;
@@ -152,12 +164,14 @@ class _ExchangePageState extends State<ExchangePage> {
       final endpoint = _isBuying ? '/api/v1/exchange/buy' : '/api/v1/exchange/sell';
       final resp = await _api.post(endpoint, data: {
         ..._requestBody(amountText),
+        'idempotency_key': idempotencyKey,
         ...?captcha?.toRequestBody(),
       });
       setState(() {
         _result = resp['data'];
         _success = true;
         _loading = false;
+        _idempotencyKey = null;
       });
     } on ApiException catch (e) {
       setState(() {
@@ -208,6 +222,7 @@ class _ExchangePageState extends State<ExchangePage> {
                               _isBuying = true;
                               _quote = null;
                               _result = null;
+                              _idempotencyKey = null;
                             })),
                           ),
                           const SizedBox(width: 8),
@@ -216,6 +231,7 @@ class _ExchangePageState extends State<ExchangePage> {
                               _isBuying = false;
                               _quote = null;
                               _result = null;
+                              _idempotencyKey = null;
                             })),
                           ),
                         ],
@@ -257,6 +273,7 @@ class _ExchangePageState extends State<ExchangePage> {
                             _selectedCurrencyId = v;
                             _quote = null;
                             _result = null;
+                            _idempotencyKey = null;
                           }),
                         ),
                         const SizedBox(height: 16),
@@ -267,7 +284,10 @@ class _ExchangePageState extends State<ExchangePage> {
                         controller: _amountCtrl,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                         // 数量一变旧报价即作废：报价卡与"确认兑换"按钮同时消失，必须重新询价
-                        onChanged: (_) => setState(() => _quote = null),
+                        onChanged: (_) => setState(() {
+                          _quote = null;
+                          _idempotencyKey = null;
+                        }),
                         decoration: InputDecoration(
                           labelText: _isBuying ? '${AppTranslations.t('exchange.payment_amount')}' : '${AppTranslations.t('exchange.sell_amount')}',
                           prefixIcon: const Icon(Icons.monetization_on_outlined),

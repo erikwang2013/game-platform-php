@@ -10,6 +10,7 @@ namespace app\api\v1\controller;
 use common\model\ExchangeRecord;
 use common\model\Game;
 use common\model\GameCurrency;
+use common\model\Transaction;
 use common\model\UserGameWallet;
 use common\model\UserWallet;
 use erikwang2013\apidoc\annotation as Apidoc;
@@ -107,6 +108,7 @@ class ExchangeController extends BaseController
     #[Apidoc\Param(name: "game_id", type: "string", require: true, desc: "游戏ID")]
     #[Apidoc\Param(name: "currency_id", type: "string", require: true, desc: "币种ID")]
     #[Apidoc\Param(name: "platform_amount", type: "float", require: true, desc: "平台币数量")]
+    #[Apidoc\Param(name: "idempotency_key", type: "string", require: false, desc: "幂等键（≤64字符，也可用 Idempotency-Key 请求头）；同键重试返回首次成交结果")]
     public function buy(Request $request): Response
     {
         return $this->doExchange($request, 'in');
@@ -121,14 +123,9 @@ class ExchangeController extends BaseController
     #[Apidoc\Param(name: "platform_amount", type: "float", require: true, desc: "平台币数量")]
     #[Apidoc\Param(name: "captcha_key", type: "string", require: true, desc: "点击验证码 key")]
     #[Apidoc\Param(name: "clicks", type: "array", require: true, desc: "点击坐标集合，元素含 x/y")]
+    #[Apidoc\Param(name: "idempotency_key", type: "string", require: false, desc: "幂等键（≤64字符，也可用 Idempotency-Key 请求头）；同键重试返回首次成交结果")]
     public function sell(Request $request): Response
     {
-        // 卖出是平台币流出，要过验证码；买入(buy)不加——校验只能落在这里，
-        // 因为 doExchange 的 validator 与 buy 共用，往里加必填键会把 buy 一起打断
-        if (!$this->captchaOk($request)) {
-            return $this->fail(trans('Incorrect captcha, please try again'), 422);
-        }
-
         return $this->doExchange($request, 'out');
     }
 
@@ -180,13 +177,35 @@ class ExchangeController extends BaseController
             'game_id'         => 'required',
             'currency_id'     => 'required',
             'platform_amount' => 'required|numeric|min:0.0001',
+            'idempotency_key' => 'nullable|string|max:64',
         ]);
 
         if ($validator->fails()) {
             return $this->fail($validator->errors()->first(), 422);
         }
 
-        $userId         = $request->userId;
+        $userId = $request->userId;
+
+        // 幂等键：提交成功但响应丢失时，客户端重试必须命中同一笔成交，不能二次兑换
+        $idempotencyKey = trim((string) $request->input('idempotency_key', ''));
+        if ($idempotencyKey === '') {
+            $idempotencyKey = trim((string) $request->header('Idempotency-Key', ''));
+        }
+        if (mb_strlen($idempotencyKey) > 64) {
+            return $this->fail('idempotency_key must not exceed 64 characters', 422);
+        }
+        if ($idempotencyKey !== '') {
+            $existing = $this->findIdempotentExchange($userId, $idempotencyKey);
+            if ($existing !== null) {
+                return $this->success($this->exchangePayload($existing), 'Exchange successful');
+            }
+        }
+
+        // 卖出是平台币流出，要过验证码；买入不加。放在幂等重放之后：重试时验证码已被首次消费
+        if ($direction === 'out' && !$this->captchaOk($request)) {
+            return $this->fail(trans('Incorrect captcha, please try again'), 422);
+        }
+
         $gameId         = $this->decodeId($request->input('game_id'));
         $currencyId     = $this->decodeId($request->input('currency_id'));
         $platformAmount = (string) $request->input('platform_amount');
@@ -227,9 +246,10 @@ class ExchangeController extends BaseController
         Db::beginTransaction();
 
         try {
+            $exchangeId = $this->generateId();
             if ($direction === 'in') {
                 // Deduct platform balance
-                $deducted = UserWallet::deductBalance($userId, $legs['platform_amount'], 'exchange_out');
+                $deducted = UserWallet::deductBalance($userId, $legs['platform_amount'], 'exchange_out', 'exchange_record', (int) $exchangeId);
                 if (!$deducted) {
                     Db::rollBack();
                     return $this->fail(trans('Insufficient platform balance'), 400);
@@ -258,7 +278,7 @@ class ExchangeController extends BaseController
                 }
 
                 // Add platform balance (扣费后净值)
-                $added = UserWallet::addBalance($userId, $legs['platform_amount'], 'exchange_in');
+                $added = UserWallet::addBalance($userId, $legs['platform_amount'], 'exchange_in', 'exchange_record', (int) $exchangeId);
                 if (!$added) {
                     Db::rollBack();
                     return $this->fail(trans('Failed to add platform balance'), 500);
@@ -267,7 +287,7 @@ class ExchangeController extends BaseController
 
             // Create exchange record
             $record = new ExchangeRecord();
-            $record->id              = $this->generateId();
+            $record->id              = $exchangeId;
             $record->user_id         = $userId;
             $record->game_id         = $gameId;
             $record->currency_id     = $currencyId;
@@ -276,6 +296,7 @@ class ExchangeController extends BaseController
             $record->game_amount     = $legs['game_amount'];
             $record->rate            = $rate;
             $record->spread_fee      = $legs['spread_fee'];
+            $record->request_id      = $idempotencyKey !== '' ? $idempotencyKey : null;
             $record->save();
 
             // Get wallet balance after exchange（平台侧流水已由 WalletService 写入）
@@ -308,9 +329,54 @@ class ExchangeController extends BaseController
             ], 'Exchange successful');
         } catch (\Throwable $e) {
             Db::rollBack();
+            // 并发同键时后到者可能撞 uk_user_request：回滚后查出已提交的赢家记录，按幂等重放返回
+            if ($idempotencyKey !== '') {
+                try {
+                    $existing = $this->findIdempotentExchange($userId, $idempotencyKey);
+                    if ($existing !== null) {
+                        return $this->success($this->exchangePayload($existing), 'Exchange successful');
+                    }
+                } catch (\Throwable) {
+                    // 查询也失败则走下面 500，不掩盖原始异常
+                }
+            }
             Log::error('Exchange failed', ['user_id' => $userId, 'direction' => $direction, 'error' => $e->getMessage()]);
             return $this->fail(trans('Exchange failed, please try again later'), 500);
         }
+    }
+
+    private function findIdempotentExchange(int $userId, string $idempotencyKey): ?ExchangeRecord
+    {
+        return ExchangeRecord::where('user_id', $userId)
+            ->where('request_id', $idempotencyKey)
+            ->first();
+    }
+
+    /**
+     * 幂等重放的响应体：与首次成功响应同形。
+     * balance_after 取该笔兑换平台侧流水留存值，缺失时回落到当前钱包余额。
+     */
+    private function exchangePayload(ExchangeRecord $record): array
+    {
+        $balanceAfter = Transaction::where('user_id', $record->user_id)
+            ->where('scope', 'platform')
+            ->where('ref_type', 'exchange_record')
+            ->where('ref_id', (int) $record->id)
+            ->value('balance_after');
+        if ($balanceAfter === null) {
+            $wallet = UserWallet::where('user_id', $record->user_id)->first();
+            $balanceAfter = $wallet ? (string) $wallet->balance : '0.0000';
+        }
+
+        return [
+            'exchange_id'      => $this->encodeId((int) $record->id),
+            'direction'        => (string) $record->direction,
+            'platform_amount'  => (string) $record->platform_amount,
+            'game_amount'      => (string) $record->game_amount,
+            'spread_fee'       => (string) $record->spread_fee,
+            'rate'             => (string) $record->rate,
+            'balance_after'    => (string) $balanceAfter,
+        ];
     }
 
     private function effectiveRate(GameCurrency $gameCurrency, int $userId): string
