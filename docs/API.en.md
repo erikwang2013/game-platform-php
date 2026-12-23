@@ -321,6 +321,8 @@ Response: {
 
 method Allowed values: paypal / bank / crypto
 
+Idempotency: Optional `idempotency_key` (≤64 chars, or the `Idempotency-Key` header). A retry with the same key for the same user returns the originally created order without charging again; replay is checked before captcha verification.
+
 status:
 - approved: auto-approved (amount < auto_approve_threshold)
 - pending: pending review (amount >= auto_approve_threshold)

@@ -333,6 +333,8 @@ direction: in=买入游戏币 / out=卖出游戏币
 
 method 可选值: paypal / bank / crypto
 
+幂等：可选传 `idempotency_key`（≤64 字符，或 `Idempotency-Key` 请求头）。同用户同键的重试返回首次生成的订单，不会重复扣款；验证码校验前即命中重放。
+
 status:
 - approved: 自动通过（金额 < auto_approve_threshold）
 - pending: 待审核（金额 >= auto_approve_threshold）

@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:game_platform/app/services/chat_service.dart';
 
 /// 载荷逐字取自 service/app/api/v1/controller/ChatController.php:137-146
-/// （send() 里发布到 chat:delivery_queue，由 ChatWebSocket::deliverToUser 投给接收者）。
+/// （ChatController::send() 经 ChatWebSocket::publish 扇出到实例队列，由 ChatWebSocket::deliverToUser 投给接收者）。
 /// 站在【接收者=本客户端】视角：message.from_user_id 是对端 hashid，
 /// 信封 to_user_id 是【自己的裸 int 用户 id】——后者只用于 WS 进程投递路由。
 const String _pushJson = '{"type":"message",'

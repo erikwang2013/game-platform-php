@@ -25,6 +25,7 @@ class WithdrawOrder extends Model
         'currency',
         'method',
         'account_info',
+        'request_id',
         'status',
         'reviewer_id',
         'confirmed_by',

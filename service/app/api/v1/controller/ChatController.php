@@ -5,9 +5,9 @@
 declare(strict_types=1);
 namespace app\api\v1\controller;
 use app\model\Friend;
+use app\process\ChatWebSocket;
 use common\model\Message;
 use common\model\User;
-use support\Redis;
 use support\Request;
 use support\Response;
 use erikwang2013\apidoc\annotation as Apidoc;
@@ -157,7 +157,7 @@ class ChatController extends BaseController
 
         // Push via Redis to WebSocket process
         try {
-            $payload = json_encode([
+            ChatWebSocket::publish([
                 'type' => 'message',
                 'message' => [
                     'id' => $this->encodeId($msg->id),
@@ -167,7 +167,6 @@ class ChatController extends BaseController
                 ],
                 'to_user_id' => $peerId,
             ]);
-            Redis::lpush('chat:delivery_queue', $payload);
         } catch (\Throwable $e) {
             \support\Log::error('Chat realtime push degraded: ' . $e->getMessage());
         }

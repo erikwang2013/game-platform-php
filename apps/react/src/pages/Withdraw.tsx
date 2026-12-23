@@ -2,7 +2,7 @@
  * Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
  */
 
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError, api, type WithdrawApplied } from '../lib/api.ts';
 import { useAsync } from '../lib/hooks.ts';
@@ -25,6 +25,12 @@ const METHODS: Array<{ id: string; label: MessageKey }> = [
 /** 错误文案的**暂存形**：存「原始错误 + 兜底键」，**不存翻好的串**（理由见 `Exchange.tsx` 的 `Msg`）。 */
 type Msg = { err: unknown; fallback: MessageKey };
 
+/** 幂等键：同一次提交的重试复用同一个键，响应丢失后重试由服务端返回原订单，不会二次扣款。 */
+const newIdempotencyKey = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 export function Withdraw() {
   const { t } = useI18n();
   const wallet = useAsync(() => api.wallet(), []);
@@ -34,6 +40,7 @@ export function Withdraw() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<Msg | null>(null);
   const [done, setDone] = useState<WithdrawApplied | null>(null);
+  const idemKey = useRef<string | null>(null);
   const cap = useCaptcha();
 
   const submit = async (e: FormEvent) => {
@@ -44,18 +51,22 @@ export function Withdraw() {
     if (!amount.trim() || !accountInfo.trim()) return;
     const proof = await cap.ask();
     if (!proof) return; // 用户取消
+    const key = (idemKey.current ??= newIdempotencyKey());
     setBusy(true);
     try {
       const r = await api.applyWithdraw({
         platform_amount: amount.trim(),
         method,
         account_info: accountInfo.trim(),
+        idempotency_key: key,
         ...proof,
       });
       setDone(r);
+      idemKey.current = null;
       setAmount('');
       wallet.reload();
     } catch (e2) {
+      // 网络/服务端异常时结果可能未知：保留幂等键，重试会命中同一订单或正常创建
       setErr({ err: e2, fallback: 'error.submit_failed' });
     } finally {
       setBusy(false);
@@ -94,7 +105,10 @@ export function Withdraw() {
               className="input"
               name="method"
               value={method}
-              onChange={(e) => setMethod(e.target.value)}
+              onChange={(e) => {
+                idemKey.current = null;
+                setMethod(e.target.value);
+              }}
             >
               {METHODS.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -114,7 +128,10 @@ export function Withdraw() {
               autoComplete="off"
               required
               value={amount}
-              onChange={(e) => setAmount(e.target.value)}
+              onChange={(e) => {
+                idemKey.current = null;
+                setAmount(e.target.value);
+              }}
             />
           </label>
 
@@ -126,7 +143,10 @@ export function Withdraw() {
               rows={3}
               required
               value={accountInfo}
-              onChange={(e) => setAccountInfo(e.target.value)}
+              onChange={(e) => {
+                idemKey.current = null;
+                setAccountInfo(e.target.value);
+              }}
             />
           </label>
 

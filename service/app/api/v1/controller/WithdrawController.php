@@ -8,6 +8,7 @@ declare(strict_types=1);
 namespace app\api\v1\controller;
 
 use common\model\PlatformConfig;
+use common\model\Transaction;
 use common\model\UserIdentity;
 use common\model\UserWallet;
 use common\model\WithdrawLimit;
@@ -38,6 +39,7 @@ class WithdrawController extends BaseController
     #[Apidoc\Param(name: "account_info", type: "string", require: true, desc: "提现账户信息")]
     #[Apidoc\Param(name: "captcha_key", type: "string", require: true, desc: "点击验证码 key")]
     #[Apidoc\Param(name: "clicks", type: "array", require: true, desc: "点击坐标集合，元素含 x/y")]
+    #[Apidoc\Param(name: "idempotency_key", type: "string", require: false, desc: "幂等键（≤64字符，也可用 Idempotency-Key 请求头）；同键重试返回首次生成的订单")]
     public function apply(Request $request): Response
     {
         // Check global withdraw switch
@@ -52,10 +54,28 @@ class WithdrawController extends BaseController
             'account_info'    => 'required',
             'captcha_key'     => 'required|string',
             'clicks'          => 'required|array|min:2',
+            'idempotency_key' => 'nullable|string|max:64',
         ]);
 
         if ($validator->fails()) {
             return $this->fail($validator->errors()->first(), 422);
+        }
+
+        $userId = $request->userId;
+
+        // 幂等键：提交成功但响应丢失时，客户端重试必须命中同一笔订单，不能二次扣款
+        $idempotencyKey = trim((string) $request->input('idempotency_key', ''));
+        if ($idempotencyKey === '') {
+            $idempotencyKey = trim((string) $request->header('Idempotency-Key', ''));
+        }
+        if (mb_strlen($idempotencyKey) > 64) {
+            return $this->fail('idempotency_key must not exceed 64 characters', 422);
+        }
+        if ($idempotencyKey !== '') {
+            $existing = $this->findIdempotentOrder($userId, $idempotencyKey);
+            if ($existing !== null) {
+                return $this->success($this->appliedPayload($existing));
+            }
         }
 
         // 提现是资金出口，必须过验证码（与登录/注册同一道闸）
@@ -63,7 +83,6 @@ class WithdrawController extends BaseController
             return $this->fail(trans('Incorrect captcha, please try again'), 422);
         }
 
-        $userId         = $request->userId;
         $platformAmount = (string) $request->input('platform_amount');
         $method         = $request->input('method');
         $accountInfo    = $request->input('account_info');
@@ -85,7 +104,7 @@ class WithdrawController extends BaseController
         }
 
         try {
-            return $this->applyLocked($request, $userId, $platformAmount, $method, $accountInfo);
+            return $this->applyLocked($request, $userId, $platformAmount, $method, $accountInfo, $idempotencyKey);
         } finally {
             try {
                 self::releaseLockIfOwned($lockKey, $lockToken);
@@ -113,8 +132,16 @@ class WithdrawController extends BaseController
         );
     }
 
-    private function applyLocked(Request $request, int $userId, string $platformAmount, string $method, $accountInfo): Response
+    private function applyLocked(Request $request, int $userId, string $platformAmount, string $method, $accountInfo, string $idempotencyKey = ''): Response
     {
+        // 拿到锁后重查一次：覆盖「前一次请求刚好在拿锁前提交完成」的窗口
+        if ($idempotencyKey !== '') {
+            $existing = $this->findIdempotentOrder($userId, $idempotencyKey);
+            if ($existing !== null) {
+                return $this->success($this->appliedPayload($existing));
+            }
+        }
+
         // 合规钩子（默认 no-op，config/compliance.php enabled=false 时与改造前行为完全一致）
         ComplianceCheckService::beforeWithdraw($userId, $platformAmount, (string) $method, $this->resolveCountry($request));
 
@@ -256,6 +283,7 @@ class WithdrawController extends BaseController
             $order->fiat_amount     = $actualAmount;
             $order->method          = $method;
             $order->account_info    = $accountInfo;
+            $order->request_id      = $idempotencyKey !== '' ? $idempotencyKey : null;
             $order->status          = $status;
             $order->save();
 
@@ -302,9 +330,58 @@ class WithdrawController extends BaseController
             ]);
         } catch (\Throwable $e) {
             Db::rollBack();
+            // 并发同键时后到者可能撞 uk_user_request：回滚后查出已提交的赢家订单，按幂等重放返回
+            if ($idempotencyKey !== '') {
+                try {
+                    $existing = $this->findIdempotentOrder($userId, $idempotencyKey);
+                    if ($existing !== null) {
+                        return $this->success($this->appliedPayload($existing));
+                    }
+                } catch (\Throwable) {
+                    // 查询也失败则走下面 500，不掩盖原始异常
+                }
+            }
             Log::error('Withdraw apply failed: ' . $e->getMessage());
             return $this->fail(trans('Withdrawal failed'), 500);
         }
+    }
+
+    private function findIdempotentOrder(int $userId, string $idempotencyKey): ?WithdrawOrder
+    {
+        return WithdrawOrder::where('user_id', $userId)
+            ->where('request_id', $idempotencyKey)
+            ->first();
+    }
+
+    /**
+     * 幂等重放的响应体：与首次成功响应同形。
+     * fee 由订单金额反推（actual = platform - fee）；balance_after 取扣款流水留存值。
+     */
+    private function appliedPayload(WithdrawOrder $order): array
+    {
+        $platformAmount = (string) $order->platform_amount;
+        $actualAmount   = (string) $order->fiat_amount;
+
+        $balanceAfter = Transaction::where('user_id', $order->user_id)
+            ->where('type', 'withdraw')
+            ->where('ref_type', 'withdraw_order')
+            ->where('ref_id', (int) $order->id)
+            ->value('balance_after');
+        if ($balanceAfter === null) {
+            $wallet = UserWallet::where('user_id', $order->user_id)->first();
+            $balanceAfter = $wallet ? (string) $wallet->balance : '0.0000';
+        }
+
+        return [
+            'order_id'        => $this->encodeId((int) $order->id),
+            'order_no'        => $order->order_no,
+            'platform_amount' => $platformAmount,
+            'fee'             => bcsub($platformAmount, $actualAmount, 4),
+            'actual_amount'   => $actualAmount,
+            'status'          => $order->status,
+            'balance_after'   => (string) $balanceAfter,
+            'created_at'      => $order->created_at,
+        ];
     }
 
     #[Apidoc\Title("提现记录")]

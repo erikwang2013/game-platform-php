@@ -1,4 +1,6 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
+import 'dart:math';
+
 import '../../i18n/translations.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -22,6 +24,14 @@ class _WithdrawPageState extends State<WithdrawPage> {
   String? _error;
   Map<String, dynamic>? _result;
   bool _success = false;
+  /// 幂等键：同一次提交的重试复用，响应丢失后重试由服务端返回原订单而不是再扣一次款
+  String? _idempotencyKey;
+
+  String _newIdempotencyKey() {
+    final rnd = Random.secure();
+    final rand = List.generate(8, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-$rand';
+  }
 
   final _methods = {
     'paypal': 'PayPal',
@@ -66,6 +76,7 @@ class _WithdrawPageState extends State<WithdrawPage> {
     final captcha = await showCaptchaDialog(context);
     if (captcha == null || !mounted) return;
 
+    final idempotencyKey = _idempotencyKey ??= _newIdempotencyKey();
     setState(() {
       _loading = true;
       _error = null;
@@ -78,12 +89,14 @@ class _WithdrawPageState extends State<WithdrawPage> {
         'platform_amount': amountText,
         'method': _method,
         'account_info': accountInfo,
+        'idempotency_key': idempotencyKey,
         ...captcha.toRequestBody(),
       });
       setState(() {
         _result = resp['data'];
         _success = true;
         _loading = false;
+        _idempotencyKey = null;
       });
     } on ApiException catch (e) {
       setState(() {
@@ -129,6 +142,7 @@ class _WithdrawPageState extends State<WithdrawPage> {
                       // Amount
                       TextField(
                         controller: _amountCtrl,
+                        onChanged: (_) => _idempotencyKey = null,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                         decoration: InputDecoration(
                           labelText: "${AppTranslations.t('withdraw.amount')}",
@@ -149,13 +163,17 @@ class _WithdrawPageState extends State<WithdrawPage> {
                         items: _methods.entries
                             .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
                             .toList(),
-                        onChanged: (v) => setState(() => _method = v ?? 'paypal'),
+                        onChanged: (v) => setState(() {
+                          _method = v ?? 'paypal';
+                          _idempotencyKey = null;
+                        }),
                       ),
                       const SizedBox(height: 16),
 
                       // Account info
                       TextField(
                         controller: _accountCtrl,
+                        onChanged: (_) => _idempotencyKey = null,
                         decoration: InputDecoration(
                           labelText: _method == 'paypal'
                               ? '${AppTranslations.t('withdraw.paypal_email')}'

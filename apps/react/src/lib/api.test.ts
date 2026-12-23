@@ -405,3 +405,25 @@ test('KYC：已有 pending/approved 时提交回 422，服务端原因原样透�
     (e: unknown) => e instanceof ApiError && e.code === 422 && e.message.includes('already have'),
   );
 });
+
+test('提现申请带幂等键时原样进请求体（响应丢失后重试复用同一键）', async () => {
+  tokens.set('t1', 'r1');
+  calls.length = 0;
+  reply = { ok: true, code: 0, data: { order_no: 'WTH2' } };
+  await api.applyWithdraw({
+    platform_amount: '20.0000',
+    method: 'paypal',
+    account_info: 'a@b.c',
+    idempotency_key: 'idem-1',
+    captcha_key: 'ck1',
+    clicks: [{ x: 10, y: 20 }],
+  });
+  assert.deepEqual(JSON.parse(String(calls[0]!.init?.body)), {
+    platform_amount: '20.0000',
+    method: 'paypal',
+    account_info: 'a@b.c',
+    idempotency_key: 'idem-1',
+    captcha_key: 'ck1',
+    clicks: [{ x: 10, y: 20 }],
+  });
+});

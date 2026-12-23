@@ -20,11 +20,19 @@ use Webman\Session\FileSessionHandler;
 use Webman\Session\RedisSessionHandler;
 use Webman\Session\RedisClusterSessionHandler;
 
+// 默认 Redis 会话：多实例/负载均衡下本机文件会话只落在一台，换实例即丢；SESSION_TYPE=file 可显式退回单机
+$sessionType     = getenv('SESSION_TYPE') ?: 'redis';
+$sessionHandlers = [
+    'file'          => FileSessionHandler::class,
+    'redis'         => RedisSessionHandler::class,
+    'redis_cluster' => RedisClusterSessionHandler::class,
+];
+
 return [
 
-    'type' => 'file', // or redis or redis_cluster
+    'type' => $sessionType, // or file or redis_cluster
 
-    'handler' => FileSessionHandler::class,
+    'handler' => $sessionHandlers[$sessionType] ?? RedisSessionHandler::class,
 
     'config' => [
         'file' => [
@@ -34,7 +42,7 @@ return [
         'redis' => [
             'host' => getenv('REDIS_HOST') ?: '127.0.0.1',
             'port' => (int)(getenv('REDIS_PORT') ?: 6379),
-            'auth' => '',
+            'auth' => getenv('REDIS_PASSWORD') ?: '',
             'timeout' => 2,
             'database' => '',
             'prefix' => 'game-platform:session:',
@@ -42,7 +50,7 @@ return [
         'redis_cluster' => [
             'host' => array_map('trim', explode(',', getenv('REDIS_CLUSTER_NODES') ?: '127.0.0.1:7000,127.0.0.1:7001')),
             'timeout' => 2,
-            'auth' => '',
+            'auth' => getenv('REDIS_PASSWORD') ?: '',
             'prefix' => 'game-platform:session:',
         ]
     ],

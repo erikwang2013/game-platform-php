@@ -140,7 +140,12 @@ export const api = {
   paymentMethods: () => get<{ list: PaymentMethod[] }>('/payment/methods'),
   createDeposit: (p: { amount: string; currency: string; payment_method_id: string }) =>
     post<DepositCreated>('/deposit/create', p),
-  applyWithdraw: (p: { platform_amount: string; method: string; account_info: string } & CaptchaProof) =>
+  applyWithdraw: (p: {
+    platform_amount: string;
+    method: string;
+    account_info: string;
+    idempotency_key?: string;
+  } & CaptchaProof) =>
     post<WithdrawApplied>('/withdraw/apply', p),
   exchangeQuote: (p: ExchangeRequest) => post<ExchangeQuote>('/exchange/quote', p),
   // 买入后端刻意不加验证码；卖出强制
